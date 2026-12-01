@@ -11,9 +11,9 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="Astralis Tails">
     <!-- Tools/publish-build.sh replaces this token with a hash of the payloads, so a bug report names its build. -->
-    <meta name="astra-build" content="8595e45f5d8a">
+    <meta name="astra-build" content="2b6ae1533fc2">
     <!-- Readable version of the same thing, for a player wondering whether the phone picked up the new build. -->
-    <meta name="astra-build-label" content="gameplay build 371.050">
+    <meta name="astra-build-label" content="gameplay-qa-fixes build 374.051">
     <title>Astralis Tails</title>
     <link rel="icon" href="TemplateData/icon.jpg">
     <link rel="apple-touch-icon" href="TemplateData/icon.jpg">
@@ -48,7 +48,7 @@
       var warningBanner = document.querySelector("#unity-warning");
 
       // Publish writes the branch and build number into the meta tag above; a build straight from the editor still has
-      // the token, and a token is not a build name, so the card shows nothing rather than "gameplay build 371.050".
+      // the token, and a token is not a build name, so the card shows nothing rather than "gameplay-qa-fixes build 374.051".
       var labelText = (document.querySelector('meta[name="astra-build-label"]') || {}).content || "";
       if (labelText.indexOf("__ASTRA") === 0 || !labelText) {
         buildLabel.style.display = "none";
@@ -108,6 +108,39 @@
             })
           );
         }
+
+        // The engine keeps its own copy of the payloads in IndexedDB as well as the worker's cache, and that database
+        // is the one that gets stuck: a half-written open leaves every later visit waiting on a lock that never comes
+        // ("[UnityCache] Error when initializing cache: Database timeout") with the loading card stopped where it was.
+        // Clearing the caches and the worker left that database in place, which is why the page stayed broken on the
+        // origin after a reload. Deleting a database waits for its connections to close and this page holds one, so the
+        // whole attempt is given a deadline and dropped: a recovery that hangs is not a recovery.
+        if (window.indexedDB && indexedDB.databases) {
+          work.push(
+            new Promise(function (resolve) {
+              var done = false;
+              function finish() { if (!done) { done = true; resolve(); } }
+
+              setTimeout(finish, 3000);
+
+              indexedDB.databases()
+                .then(function (databases) {
+                  return Promise.all(
+                    databases
+                      .filter(function (db) { return db.name && /^\/?(idbfs|UnityCache)/i.test(db.name); })
+                      .map(function (db) {
+                        return new Promise(function (settle) {
+                          var request = indexedDB.deleteDatabase(db.name);
+                          request.onsuccess = request.onerror = request.onblocked = function () { settle(); };
+                        });
+                      })
+                  );
+                })
+                .then(finish, finish);
+            })
+          );
+        }
+
         return Promise.all(work).catch(function () { /* nothing stored is not a reason to stay broken */ });
       }
 
@@ -140,10 +173,62 @@
       config.devicePixelRatio = Math.min(window.devicePixelRatio || 1, 2);
 
 
+      // A load that stops moving is the one failure the card could not report. The engine can fail to open its own
+      // cache and then never call the progress callback again, so the card sits at whatever percentage it reached for
+      // ever - no error, no retry, and a reload that lands on the same broken copy. So the card watches its own
+      // progress, and does the two things a player would: throw the stored copy away once, then say plainly that it
+      // could not be downloaded, with the reload that clears it again if the first attempt did not take.
+      var STALL_SECONDS = 30;
+      var stallLastAt = Date.now();
+      var stallLastProgress = -1;
+      var stallReported = false;
+      var booted = false;
+
+      function watchBoot() {
+        if (booted || stallReported) return;
+
+        if (Date.now() - stallLastAt < STALL_SECONDS * 1000) {
+          setTimeout(watchBoot, 1000);
+          return;
+        }
+
+        stallReported = true;
+        recoverFromStall();
+      }
+
+      function recoverFromStall() {
+        // Once per build per tab. The first attempt clears the device's copy and loads again; if the game stalls in the
+        // same place on the way back, the copy was not the problem and the page says so instead of reloading for ever.
+        var key = "astra-stalled-" + buildStamp;
+        var tried = false;
+
+        try { tried = sessionStorage.getItem(key) === "1"; } catch (e) { /* no storage is no memory, and no loop */ }
+
+        if (!tried) {
+          try { sessionStorage.setItem(key, "1"); } catch (e) { /* the reload below is still worth one try */ }
+          progressText.textContent = "The copy on this device is stuck. Clearing it and loading again\u2026";
+          setTimeout(function () { clearStoredBuild().then(function () { location.reload(); }); }, 1200);
+          return;
+        }
+
+        unityShowBanner(
+          "The game stopped loading at " + (stallLastProgress < 0 ? 0 : Math.round(stallLastProgress * 100))
+            + "%. The copy stored on this device is damaged; <b>Reload</b> throws it away and downloads the game again.",
+          "error"
+        );
+      }
+
+      setTimeout(watchBoot, STALL_SECONDS * 1000);
+
       var script = document.createElement("script");
       script.src = loaderUrl;
       script.onload = function () {
         createUnityInstance(canvas, config, function (progress) {
+          if (progress !== stallLastProgress) {
+            stallLastProgress = progress;
+            stallLastAt = Date.now();
+          }
+
           if (progress < 1) {
             loadingContainer.style.display = "flex";
             progressBarFull.style.width = (100 * progress).toFixed(0) + "%";
@@ -153,6 +238,8 @@
           }
         })
           .then(function (unityInstance) {
+            booted = true;
+
           })
           .catch(function (message) {
             unityShowBanner(message, "error");
